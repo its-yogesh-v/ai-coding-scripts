@@ -1,0 +1,10 @@
+# Merge status_line into your existing [tui] section if you have one.
+[tui]
+status_line = [
+  "model-with-reasoning",
+  "current-dir",
+  "git-branch",
+  "context-used",
+  "five-hour-limit",
+  "weekly-limit",
+]
