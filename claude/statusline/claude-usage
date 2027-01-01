@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+# Optional CLI companion for Claude Code status line usage tracking.
+# Commands: start, status, stop, list, inspect, reset, config
+# Local only: no network, no telemetry, no prompts/responses stored.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENGINE_JQ="${SCRIPT_DIR}/usage-engine.jq"
+TRACKER_DIR="${CLAUDE_USAGE_DIR:-${HOME}/.claude/usage-tracker}"
+STATE_FILE="${TRACKER_DIR}/state.json"
+OBS_FILE="${TRACKER_DIR}/observations.jsonl"
+EST_FILE="${TRACKER_DIR}/estimates.json"
+TASKS_FILE="${TRACKER_DIR}/tasks.jsonl"
+CFG_FILE="${TRACKER_DIR}/config.json"
+
+to_jq_path() {
+  local p="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$p" 2>/dev/null || printf '%s' "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+now_epoch() {
+  local n="${CLAUDE_USAGE_NOW:-$(date +%s)}"
+  printf '%s' "${n%.*}"
+}
+
+dur() {
+  local s=$1; [ "$s" -lt 0 ] && s=0
+  local d=$(( s / 86400 )) h=$(( s % 86400 / 3600 )) m=$(( s % 3600 / 60 ))
+  if [ "$d" -gt 0 ]; then printf '%dd %dh %dm' "$d" "$h" "$m"
+  elif [ "$h" -gt 0 ]; then printf '%dh %dm' "$h" "$m"
+  else printf '%dm' "$m"
+  fi
+}
+
+fmt_comma() {
+  awk -v n="${1:-0}" 'BEGIN {
+    s = sprintf("%.0f", n + 0)
+    out = ""
+    while (length(s) > 3) {
+      out = "," substr(s, length(s) - 2) out
+      s = substr(s, 1, length(s) - 3)
+    }
+    print s out
+  }'
+}
+
+LOCK_DIR="${TRACKER_DIR}/.lock"
+LOCK_HELD=0
+acquire_lock() {
+  local tries=0 max_tries=25 now lock_mtime age
+  now=$(now_epoch)
+  mkdir -p "$TRACKER_DIR" 2>/dev/null || return 1
+  while [ "$tries" -lt "$max_tries" ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      LOCK_HELD=1
+      printf '%s\n' "$now" > "${LOCK_DIR}/ts" 2>/dev/null || true
+      return 0
+    fi
+    if [ -f "${LOCK_DIR}/ts" ]; then
+      lock_mtime=$(cat "${LOCK_DIR}/ts" 2>/dev/null | tr -d '\r\n ')
+      case "$lock_mtime" in ''|*[!0-9]*) age=999 ;; *) age=$(( now - lock_mtime )) ;; esac
+      if [ "$age" -gt 10 ] || [ "$age" -lt -10 ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        continue
+      fi
+    fi
+    tries=$(( tries + 1 ))
+    sleep 0.02 2>/dev/null || true
+  done
+  return 1
+}
+
+release_lock() {
+  if [ "$LOCK_HELD" -eq 1 ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+trap release_lock EXIT
+
+atomic_write() {
+  local target="$1" tmp
+  tmp=$(mktemp "${TRACKER_DIR}/.tmp.XXXXXX" 2>/dev/null) || return 1
+  if cat > "$tmp"; then
+    mv -f "$tmp" "$target" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+read_json_or_empty() {
+  local f="$1" out
+  if [ -f "$f" ]; then
+    out=$(jq -c '.' "$f" 2>/dev/null | tr -d '\r') || out='{}'
+    [ -z "$out" ] && out='{}'
+    printf '%s' "$out"
+  else
+    printf '{}'
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: claude-usage <command> [args]
+
+Commands:
+  start "<name>"                 Start tracking a coding task
+  status                         Show active task token usage & quota estimates
+  stop                           Stop and save the active task summary
+  list [n]                       List the last n completed tasks (default: 10)
+  inspect                        Show learned estimates, confidence, and storage stats
+  reset [--estimates-only|--all] [--yes]
+                                 Reset learned estimates (default) or all local data
+  config [show | set <k> <v>]    View or update ~/.claude/usage-tracker/config.json
+EOF
+}
+
+get_active_task_json() {
+  [ -f "$TASKS_FILE" ] || { printf 'null'; return; }
+  jq -R -s -c '
+    split("\n") | map(select(length > 0) | (fromjson? // empty)) |
+    map(select(.status == "active")) | last // null
+  ' "$TASKS_FILE" 2>/dev/null | tr -d '\r'
+}
+
+print_task_report() {
+  local task_json="$1" now="$2" state_json="$3" est_json="$4" cfg_json="$5" header="$6"
+  local report
+  report=$(jq -n -r \
+    -L "$(to_jq_path "$SCRIPT_DIR")" \
+    --argjson task "$task_json" \
+    --argjson now "$now" \
+    --argjson raw_state "$state_json" \
+    --argjson est "$est_json" \
+    --argjson raw_cfg "$cfg_json" \
+    '
+    include "usage-engine";
+    merge_config($raw_cfg) as $cfg |
+    ($raw_state | normalize_state) as $st |
+    ($task.end_totals // $st.account_totals) as $cur_tot |
+    ($task.start_totals // tok_zero) as $st_tot |
+    {
+      input: (($cur_tot.input | num_or_zero) - ($st_tot.input | num_or_zero) | if . < 0 then 0 else . end),
+      output: (($cur_tot.output | num_or_zero) - ($st_tot.output | num_or_zero) | if . < 0 then 0 else . end),
+      cache_creation: (($cur_tot.cache_creation | num_or_zero) - ($st_tot.cache_creation | num_or_zero) | if . < 0 then 0 else . end),
+      cache_read: (($cur_tot.cache_read | num_or_zero) - ($st_tot.cache_read | num_or_zero) | if . < 0 then 0 else . end)
+    } as $d |
+    (($task.end_ts // $now) - ($task.start_ts // $now) | if . < 0 then 0 else . end) as $elapsed |
+    ($task.model // "unknown") as $model |
+    ($task.effort // "unknown") as $effort |
+    (lookup_estimate($est; "seven_day"; $model; $effort)) as $e7 |
+    (lookup_estimate($est; "five_hour"; $model; $effort)) as $e5 |
+    (estimate_task_pct($e7; $d; $cfg)) as $est_7d_pct |
+    (estimate_task_pct($e5; $d; $cfg)) as $est_5h_pct |
+
+    # Directly observed quota changes (only valid if same reset window and non-decreasing)
+    ($task.start_windows // {}) as $sw |
+    ($task.end_windows // {
+      five_hour: {pct: ($st.windows.five_hour.last_pct // null), resets_at: ($st.windows.five_hour.resets_at // null)},
+      seven_day: {pct: ($st.windows.seven_day.last_pct // null), resets_at: ($st.windows.seven_day.resets_at // null)}
+    }) as $ew |
+    def obs_delta($w):
+      if ($sw[$w].pct // null) == null or ($ew[$w].pct // null) == null then null
+      elif ($sw[$w].resets_at // null) != null and ($ew[$w].resets_at // null) != null and (($ew[$w].resets_at - $sw[$w].resets_at) | fabs) > 300 then null
+      elif $ew[$w].pct < $sw[$w].pct then null
+      else (($ew[$w].pct - $sw[$w].pct) | round2)
+      end;
+    [
+      $task.name,
+      $elapsed,
+      ($d.input | round),
+      ($d.output | round),
+      ($d.cache_creation | round),
+      ($d.cache_read | round),
+      (obs_delta("seven_day") // "none"),
+      (if $est_7d_pct != null then ($est_7d_pct | tostring) else "learning" end),
+      ($e7.confidence // "Learning"),
+      (obs_delta("five_hour") // "none"),
+      (if $est_5h_pct != null then ($est_5h_pct | tostring) else "learning" end),
+      ($e5.confidence // "Learning")
+    ] | join("\u001f")
+    ' 2>/dev/null | tr -d '\r')
+
+  IFS=$'\x1f' read -r tname elapsed din dout dcc dcr obs7 est7 conf7 obs5 est5 conf5 <<< "$report"
+  [ -n "$header" ] && printf '%s\n' "$header"
+  printf 'Task: %s\n' "$tname"
+  printf 'Duration: %s\n' "$(dur "$elapsed")"
+  printf 'Input: %s\n' "$(fmt_comma "$din")"
+  printf 'Output: %s\n' "$(fmt_comma "$dout")"
+  printf 'Cache creation: %s\n' "$(fmt_comma "$dcc")"
+  printf 'Cache reads: %s\n' "$(fmt_comma "$dcr")"
+  if [ "$obs7" != "none" ]; then
+    printf 'Observed weekly change: %s%% (direct)\n' "$obs7"
+  fi
+  if [ "$est7" != "learning" ]; then
+    printf 'Estimated weekly consumption: ~%s%% (model, %s confidence)\n' "$est7" "$conf7"
+  else
+    printf 'Estimated weekly consumption: Learning…\n'
+  fi
+  if [ "$obs5" != "none" ]; then
+    printf 'Observed five-hour change: %s%% (direct)\n' "$obs5"
+  fi
+  if [ "$est5" != "learning" ]; then
+    printf 'Estimated five-hour consumption: ~%s%% (model, %s confidence)\n' "$est5" "$conf5"
+  else
+    printf 'Estimated five-hour consumption: Learning…\n'
+  fi
+}
+
+cmd="${1:-help}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+  start)
+    name="${*:-}"
+    if [ -z "$name" ]; then
+      printf 'Error: task name required. Usage: claude-usage start "Task name"\n' >&2
+      exit 1
+    fi
+    acquire_lock || { printf 'Error: could not acquire lock.\n' >&2; exit 1; }
+    active=$(get_active_task_json)
+    if [ "$active" != "null" ] && [ -n "$active" ]; then
+      aname=$(printf '%s' "$active" | jq -r '.name' 2>/dev/null | tr -d '\r')
+      printf 'Error: task "%s" is already active. Run "claude-usage stop" first.\n' "$aname" >&2
+      exit 1
+    fi
+    now=$(now_epoch)
+    state_json=$(read_json_or_empty "$STATE_FILE")
+    mkdir -p "$TRACKER_DIR"
+    new_task=$(jq -n -c \
+      -L "$(to_jq_path "$SCRIPT_DIR")" \
+      --arg name "$name" \
+      --argjson now "$now" \
+      --argjson raw_state "$state_json" \
+      '
+      include "usage-engine";
+      ($raw_state | normalize_state) as $st |
+      (($st.sessions | to_entries | max_by(.value.updated_at // 0) | .value) // {}) as $latest |
+      {
+        id: "task-\($now)",
+        name: $name,
+        status: "active",
+        start_ts: $now,
+        model: ($latest.model // "unknown"),
+        effort: ($latest.effort // "unknown"),
+        start_totals: $st.account_totals,
+        start_windows: {
+          five_hour: {pct: ($st.windows.five_hour.last_pct // null), resets_at: ($st.windows.five_hour.resets_at // null)},
+          seven_day: {pct: ($st.windows.seven_day.last_pct // null), resets_at: ($st.windows.seven_day.resets_at // null)}
+        }
+      }
+      ' 2>/dev/null | tr -d '\r')
+    printf '%s\n' "$new_task" >> "$TASKS_FILE"
+    release_lock
+    printf 'Started task: %s\n' "$name"
+    ;;
+
+  status)
+    active=$(get_active_task_json)
+    if [ "$active" = "null" ] || [ -z "$active" ]; then
+      printf 'No active task.\n'
+      exit 0
+    fi
+    now=$(now_epoch)
+    state_json=$(read_json_or_empty "$STATE_FILE")
+    est_json=$(read_json_or_empty "$EST_FILE")
+    cfg_json=$(read_json_or_empty "$CFG_FILE")
+    print_task_report "$active" "$now" "$state_json" "$est_json" "$cfg_json" ""
+    ;;
+
+  stop)
+    acquire_lock || { printf 'Error: could not acquire lock.\n' >&2; exit 1; }
+    active=$(get_active_task_json)
+    if [ "$active" = "null" ] || [ -z "$active" ]; then
+      printf 'No active task to stop.\n'
+      exit 1
+    fi
+    now=$(now_epoch)
+    state_json=$(read_json_or_empty "$STATE_FILE")
+    est_json=$(read_json_or_empty "$EST_FILE")
+    cfg_json=$(read_json_or_empty "$CFG_FILE")
+    closed=$(jq -n -c \
+      -L "$(to_jq_path "$SCRIPT_DIR")" \
+      --argjson task "$active" \
+      --argjson now "$now" \
+      --argjson raw_state "$state_json" \
+      '
+      include "usage-engine";
+      ($raw_state | normalize_state) as $st |
+      $task + {
+        status: "completed",
+        end_ts: $now,
+        end_totals: $st.account_totals,
+        end_windows: {
+          five_hour: {pct: ($st.windows.five_hour.last_pct // null), resets_at: ($st.windows.five_hour.resets_at // null)},
+          seven_day: {pct: ($st.windows.seven_day.last_pct // null), resets_at: ($st.windows.seven_day.resets_at // null)}
+        }
+      }
+      ' 2>/dev/null | tr -d '\r')
+    # Rewrite tasks.jsonl replacing active record with completed record.
+    tid=$(printf '%s' "$active" | jq -r '.id' 2>/dev/null | tr -d '\r')
+    jq -R -s -r --arg tid "$tid" --argjson closed "$closed" '
+      split("\n") | map(select(length > 0) | (fromjson? // empty)) |
+      map(if .id == $tid and .status == "active" then $closed else . end) |
+      map(tojson) | join("\n")
+    ' "$TASKS_FILE" 2>/dev/null | tr -d '\r' | atomic_write "$TASKS_FILE"
+    printf '\n' >> "$TASKS_FILE"
+    release_lock
+    print_task_report "$closed" "$now" "$state_json" "$est_json" "$cfg_json" "Stopped task."
+    ;;
+
+  list)
+    limit="${1:-10}"
+    if [ ! -f "$TASKS_FILE" ]; then
+      printf 'No tasks recorded.\n'
+      exit 0
+    fi
+    jq -R -s -r --argjson n "$limit" '
+      split("\n") | map(select(length > 0) | (fromjson? // empty)) |
+      reverse | .[:$n] |
+      if length == 0 then "No tasks recorded."
+      else
+        .[] |
+        ((.end_totals.input // 0) - (.start_totals.input // 0) | if . < 0 then 0 else round end) as $in |
+        ((.end_totals.output // 0) - (.start_totals.output // 0) | if . < 0 then 0 else round end) as $out |
+        "[\(.status)] \(.name) — in: \($in), out: \($out)"
+      end
+    ' "$TASKS_FILE" 2>/dev/null | tr -d '\r'
+    ;;
+
+  inspect|stats)
+    est_json=$(read_json_or_empty "$EST_FILE")
+    obs_count=0
+    [ -f "$OBS_FILE" ] && obs_count=$(wc -l < "$OBS_FILE" 2>/dev/null | tr -d ' \r\n')
+    printf 'Storage directory: %s\n' "$TRACKER_DIR"
+    printf 'Observations stored: %s\n' "${obs_count:-0}"
+    jq -n -r --argjson est "$est_json" '
+      if ($est.windows | type) != "object" then
+        "Estimates: Learning (no observations yet)"
+      else
+        ["five_hour", "seven_day"][] as $w |
+        ($est.windows[$w].global // {}) as $g |
+        "",
+        "Window: \($w)",
+        "  Global: \(($g.confidence // "Learning")) | obs: \($g.obs_count // 0) (total \($g.total_obs // 0)) | coverage: \($g.coverage_pct // 0)% | raw tok/1%: \($g.raw_tokens_per_pct // "n/a") | weighted tok/1%: \($g.weighted_tokens_per_pct // "n/a") | rel error: \($g.rel_error // "n/a")",
+        (($est.windows[$w].by_model // {}) | to_entries[]? |
+          "  Model [\(.key)]: \(.value.confidence) | obs: \(.value.obs_count) | coverage: \(.value.coverage_pct)% | raw tok/1%: \(.value.raw_tokens_per_pct // "n/a")"),
+        (($est.windows[$w].by_model_effort // {}) | to_entries[]? |
+          "  Model+Effort [\(.key)]: \(.value.confidence) | obs: \(.value.obs_count) | coverage: \(.value.coverage_pct)% | raw tok/1%: \(.value.raw_tokens_per_pct // "n/a")")
+      end
+    ' 2>/dev/null | tr -d '\r'
+    ;;
+
+  reset)
+    mode="estimates"
+    yes=0
+    for arg in "$@"; do
+      case "$arg" in
+        --all) mode="all" ;;
+        --estimates-only) mode="estimates" ;;
+        --yes|-y) yes=1 ;;
+      esac
+    done
+    if [ "$yes" -ne 1 ]; then
+      printf 'This will reset %s in %s. Continue? [y/N] ' "$mode" "$TRACKER_DIR"
+      read -r ans
+      case "$ans" in y|Y|yes|YES) ;; *) printf 'Cancelled.\n'; exit 0 ;; esac
+    fi
+    acquire_lock || { printf 'Error: could not acquire lock.\n' >&2; exit 1; }
+    if [ "$mode" = "all" ]; then
+      rm -f "$OBS_FILE" "$EST_FILE" "$STATE_FILE" "$TASKS_FILE" "${STATE_FILE}.corrupt"
+      printf 'Reset all usage tracker data.\n'
+    else
+      rm -f "$OBS_FILE" "$EST_FILE"
+      printf 'Reset learned estimates and observation history (kept tasks and config).\n'
+    fi
+    release_lock
+    ;;
+
+  config)
+    sub="${1:-show}"
+    shift 2>/dev/null || true
+    case "$sub" in
+      show)
+        cfg_json=$(read_json_or_empty "$CFG_FILE")
+        jq -n -L "$(to_jq_path "$SCRIPT_DIR")" --argjson raw "$cfg_json" \
+          'include "usage-engine"; merge_config($raw)' 2>/dev/null | tr -d '\r'
+        ;;
+      set)
+        key="${1:-}"; val="${2:-}"
+        if [ -z "$key" ] || [ -z "$val" ]; then
+          printf 'Usage: claude-usage config set <key> <value>\n' >&2
+          exit 1
+        fi
+        mkdir -p "$TRACKER_DIR"
+        cfg_json=$(read_json_or_empty "$CFG_FILE")
+        # Try JSON literal first (numbers/booleans), else string.
+        if jq -n -e "$val" >/dev/null 2>&1; then
+          printf '%s' "$cfg_json" | jq --arg k "$key" --argjson v "$val" 'setpath(($k | split(".")); $v)' 2>/dev/null | tr -d '\r' | atomic_write "$CFG_FILE"
+        else
+          printf '%s' "$cfg_json" | jq --arg k "$key" --arg v "$val" 'setpath(($k | split(".")); $v)' 2>/dev/null | tr -d '\r' | atomic_write "$CFG_FILE"
+        fi
+        printf 'Updated config: %s = %s\n' "$key" "$val"
+        ;;
+      *)
+        printf 'Unknown config subcommand: %s\n' "$sub" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  help|--help|-h)
+    usage
+    ;;
+
+  *)
+    printf 'Unknown command: %s\n\n' "$cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
